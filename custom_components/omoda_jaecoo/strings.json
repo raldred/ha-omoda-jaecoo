@@ -197,6 +197,7 @@
       "steering_wheel_heat": {"name": "Steering-wheel heating"}
     },
     "lock": {"lock": {"name": "Doors"}},
+    "button": {"wake": {"name": "Wake vehicle"}},
     "climate": {"climate": {"name": "Climate"}},
     "switch": {"rear_defrost": {"name": "Rear-window defrost"}},
     "device_tracker": {"location": {"name": "Last reported location"}}

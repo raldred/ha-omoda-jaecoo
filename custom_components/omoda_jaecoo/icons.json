@@ -1,5 +1,8 @@
 {
   "entity": {
+    "button": {
+      "wake": {"default": "mdi:car-connected"}
+    },
     "switch": {
       "rear_defrost": {
         "default": "mdi:car-defrost-rear"

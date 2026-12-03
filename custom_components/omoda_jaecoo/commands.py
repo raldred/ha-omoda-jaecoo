@@ -1,4 +1,4 @@
-"""Explicit, accepted-only EU body/conditioning commands; no wake or write retries.
+"""Explicit EU vehicle commands; never automatically retry a write.
 
 The caller owns opt-in, persistent PIN blocking, and account-wide serialization.
 No request occurs at import, construction, or argument validation time.
@@ -13,6 +13,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 import aiohttp
@@ -30,6 +31,9 @@ from .api import (
     JaecooApi,
     Vehicle,
     _bff_headers,
+    _retry_after,
+    _signed_tsp_body,
+    _signed_tsp_headers,
     _valid_vin,
 )
 
@@ -45,9 +49,10 @@ COMMAND_ROUTES = {
     # Separate official routes; heating takes "duration", rear defrost takes "times".
     "rapid_heat": (TSP, "/asc/vehicleControl/heatingControl"),
     "rear_defrost": (TSP, "/asc/vehicleControl/backDefrostingControl"),
+    "wake": (TSP, "/asc/vehicleControl/smsAwaken"),
 }
 # Routes that can physically act on the car: an ambiguous outcome is never a failure.
-_PHYSICAL_ROUTES = frozenset({"lock", "climate", "rapid_heat", "rear_defrost"})
+_PHYSICAL_ROUTES = frozenset({"lock", "climate", "rapid_heat", "rear_defrost", "wake"})
 _ACCEPTED = frozenset({"000000", "A00079"})
 _PREPARATION_SUCCESS = frozenset({"000000", "0", "200"})
 _REJECTED = frozenset(
@@ -101,6 +106,18 @@ class PinVerificationError(CommandError):
 
 class CommandOutcomeUnknown(CommandError):
     """Submission outcome is ambiguous; the caller must not retry automatically."""
+
+
+class WakeRejected(CommandError):
+    """The wake was definitively rejected by the backend."""
+
+
+class WakeQuotaExceeded(WakeRejected):
+    """The backend imposed a wake rate limit or quota."""
+
+    def __init__(self, retry_after: float | None) -> None:
+        super().__init__("The backend limited wake requests. Try again later.")
+        self.retry_after = retry_after
 
 
 class PinVerificationCancelled(asyncio.CancelledError):
@@ -169,6 +186,10 @@ def _discovery_contains(result: dict[str, Any], vin: str) -> bool:
     )
 
 
+def valid_control_pin(pin: Any) -> bool:
+    return isinstance(pin, str) and re.fullmatch(r"[0-9]{4,8}", pin) is not None
+
+
 def _permission_integer(value: Any) -> int | None:
     if isinstance(value, bool):
         return None
@@ -196,7 +217,7 @@ class CommandClient:
     def _validate(self, vin: str, pin: str, flag: bool) -> Vehicle:
         if type(flag) is not bool:
             raise CommandError("Command state must be a boolean.")
-        if not isinstance(pin, str) or re.fullmatch(r"[0-9]{4,8}", pin) is None:
+        if not valid_control_pin(pin):
             raise CommandError(
                 "A control PIN of 4 to 8 digits is required; no command was sent."
             )
@@ -227,6 +248,10 @@ class CommandClient:
                 ssl=True,
                 raise_for_status=False,
             ) as response:
+                if route == "wake" and response.status == 429:
+                    raise WakeQuotaExceeded(
+                        _retry_after(getattr(response, "headers", {}).get("Retry-After"))
+                    )
                 if not 200 <= response.status < 300:
                     raise failure(
                         "Backend response did not establish command acceptance."
@@ -239,6 +264,10 @@ class CommandClient:
                     ) from None
                 if not isinstance(result, dict):
                     raise failure("Backend returned an unexpected command response.")
+                if route == "wake" and result.get("code") == "A07312":
+                    raise WakeQuotaExceeded(
+                        _retry_after(getattr(response, "headers", {}).get("Retry-After"))
+                    )
                 return result
         except asyncio.CancelledError:
             if physical:
@@ -370,6 +399,45 @@ class CommandClient:
                 "PIN verification failed or was inconclusive; no command was sent."
             ) from None
 
+    async def _control_session(self, vin: str) -> ControlSession:
+        try:
+            return await self._api.async_control_session(vin)
+        except ApiError:
+            raise CommandError(
+                "Control session is unavailable; no command was sent."
+            ) from None
+
+    async def async_wake(self, vin: str, *, on_send: Callable[[], None]) -> None:
+        """Send one signed wake to a current, explicitly authorized vehicle."""
+        credentials = await self._control_session(vin)
+        # No dedicated wake permission is established. Require the same positive
+        # body-control authority as lock, plus current account discovery; neither
+        # a telemetry snapshot nor a token alone establishes write permission.
+        await self._authority(vin, credentials, 203)
+        discovery = await self._bff("vehicles", credentials, {})
+        if not _successful(discovery) or not _discovery_contains(discovery, vin):
+            raise CommandError(
+                "Current discovery did not establish vehicle access; no wake request was sent."
+            )
+        timestamp = int(time.time() * 1000)
+        headers = _signed_tsp_headers(credentials.user_token, timestamp)
+        headers["Accept"] = "application/json, text/plain, */*"
+        body = _signed_tsp_body(vin, timestamp)
+        on_send()
+        result = await self._post("wake", headers, body)
+        code = result.get("code")
+        if code == "A00084":
+            raise WakeRejected("The backend denied the wake request (A00084).")
+        if (
+            code != "000000"
+            or result.get("success") is False
+            or result.get("ok") is False
+            or result.get("error")
+        ):
+            raise CommandOutcomeUnknown(
+                "Wake acceptance is unknown; do not retry automatically."
+            )
+
     async def _submit(
         self,
         vin: str,
@@ -380,12 +448,7 @@ class CommandClient:
         *,
         required: tuple[int, ...] = (),
     ) -> None:
-        try:
-            credentials = await self._api.async_control_session(vin)
-        except ApiError:
-            raise CommandError(
-                "Control session is unavailable; no command was sent."
-            ) from None
+        credentials = await self._control_session(vin)
         await self._authority(vin, credentials, category, required)
         task_id = await self._task_id(vin, pin, credentials)
         timestamp = int(time.time() * 1000)

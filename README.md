@@ -150,6 +150,18 @@ Direct callers require administrator access; trusted automations may call it wit
 
 Native `lock.lock` / `lock.unlock` and `climate.turn_on` / `climate.turn_off` are supported. Climate uses OFF / HEAT_COOL and discovered temperature bounds/step. Changing temperature while off/unknown only records a local preference; when reported on it submits one command. Set HVAC mode and temperature separately—combined requests are rejected rather than silently ignored.
 
+### Experimental wake button
+
+With remote controls enabled and a PIN saved, find **Wake vehicle** on the vehicle's device page and enable the entity. The button is disabled by default. It does not transmit the PIN, but it is unavailable while controls are PIN-blocked. Wake also requires current account access to the selected vehicle and the existing lock authority. That authority is a local safeguard, not a known wake-specific permission.
+
+A press sends one wake request. The integration waits at least 300 seconds after any wake submission before allowing another on the account, even if the outcome is unknown. A longer server `Retry-After` takes precedence. The integration saves the deadline across reloads and never retries a wake automatically.
+
+Check `last_wake_status` on the button. `accepted_unconfirmed` means the server accepted the request but the integration has not seen a newer vehicle report. `confirmed` means a source report newer than both the request and the previous snapshot arrived during the one-minute check. It does not prove the wake caused the report. The button shows that report's time in `last_wake_report_time`. A quota rejection or an unknown outcome is shown separately.
+
+E5 compatibility has not been verified on a vehicle. Use the button manually while safely parked. Refresh, routine polling and other controls never send a separate wake request. The button does not fall back to climate, location or MQTT.
+
+EU iOS app metadata identifies the `smsAwaken` route. The [Omoda 9 implementation](https://github.com/chery-connect-ha/omoda9-ha/blob/master/custom_components/chery_connect/core/wake.py) shows the signed request shape and quota code `A07312`. This integration uses its existing TSP signing and treats only `000000` as acceptance. It does not treat `A00079` as success for wake.
+
 ### Rapid heating and rear-window defrost
 
 Rapid heating has been confirmed working on the tested E5. It requests cabin heating through the official app's one-touch heating route:
@@ -226,7 +238,7 @@ The compatibility CI also runs HA 2026.7.1. HACS validation and Hassfest run wit
 Build a release from a committed tree:
 
 ```sh
-python3 scripts/build_release.py --ref HEAD --expected-version 0.7.3
+python3 scripts/build_release.py --ref HEAD --expected-version 0.7.4
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
