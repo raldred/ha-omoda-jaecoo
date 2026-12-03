@@ -112,7 +112,8 @@ async def test_account_cooldown_and_no_retry(
     hass, entry, mock_api, monkeypatch, error, status, cooldown
 ):
     coord, client = await setup(hass, entry, both=True)
-    now = coordinator_module.time.monotonic()
+    # Use an exact clock value to test the cooldown boundary without float rounding.
+    now = 1_000
     monkeypatch.setattr(
         coordinator_module,
         "time",
