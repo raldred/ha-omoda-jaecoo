@@ -35,6 +35,9 @@ from .commands import (
     CommandOutcomeUnknown,
     PinVerificationCancelled,
     PinVerificationError,
+    WakeQuotaExceeded,
+    WakeRejected,
+    valid_control_pin,
 )
 from .const import (
     CHARGING_QUERY_SECONDS,
@@ -47,6 +50,7 @@ from .const import (
     CONF_PIN_BLOCKED,
     CONF_POLL_INTERVAL,
     CONF_SELECTED_VINS,
+    CONF_WAKE_COOLDOWN_UNTIL,
     DEFAULT_CLIMATE_DURATION,
     DEFAULT_POLL_INTERVAL,
     DOMAIN,
@@ -71,8 +75,20 @@ _LOGGER = logging.getLogger(__name__)
 # the previous read; the overall deadline also bounds slow network responses.
 LOCK_STATUS_DELAYS = (1, 4, 5, 10, 15)
 LOCK_STATUS_TIMEOUT = 60
-# Every explicit command this integration can submit. Anything else is refused
-# before opt-in, PIN or authority handling is reached.
+WAKE_COOLDOWN_SECONDS = 300
+WAKE_STATUS_DELAYS = (5, 5, 10, 15, 15)
+WAKE_STATUS_TIMEOUT = 60
+OBSERVATION_TIME_KEYS = (
+    "time",
+    "resultTime",
+    "reportTime",
+    "collectTime",
+    "timestamp",
+    "updateTime",
+)
+# Prefer explicit report times. Other fields may date a cloud read or cache write.
+WAKE_SOURCE_TIME_KEYS = ("reportTime", "collectTime", "time")
+# Commands handled by the PIN-verified actuator dispatcher. Wake is separate.
 COMMAND_KINDS = frozenset({"lock", "climate", "rapid_heat", "rear_defrost"})
 
 
@@ -146,16 +162,11 @@ def binary_state(value: Any) -> bool | None:
     return bool(parsed) if parsed in (0.0, 1.0) else None
 
 
-def observation_time(data: dict[str, Any], now: datetime) -> datetime | None:
+def observation_time(
+    data: dict[str, Any], now: datetime, keys: tuple[str, ...] = OBSERVATION_TIME_KEYS
+) -> datetime | None:
     """Accept epoch seconds/ms or explicit-zone ISO dates, never guess a timezone."""
-    for key in (
-        "time",
-        "resultTime",
-        "reportTime",
-        "collectTime",
-        "timestamp",
-        "updateTime",
-    ):
+    for key in keys:
         value = data.get(key)
         if value is None or isinstance(value, bool):
             continue
@@ -278,6 +289,10 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
         self.command_client = command_client
         self._command_lock = asyncio.Lock()
         self._last_command_at: float | None = None
+        self._wake_blocked_until = 0.0
+        self.last_wake_status: dict[str, str] = {}
+        self.last_wake_report: dict[str, datetime] = {}
+        self._realtime_lock = asyncio.Lock()
         self.last_command_status: dict[str, str] = {}
         self._last_command_kind: dict[str, str] = {}
         self._lock_requests: dict[str, LockRequest] = {}
@@ -326,7 +341,8 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
         previous = self.data or {}
         try:
             for vin in self.selected_vins:
-                raw = await self.api.async_realtime(vin)
+                async with self._realtime_lock:
+                    raw = await self.api.async_realtime(vin)
                 result[vin] = normalize_snapshot(
                     raw,
                     dt_util.utcnow(),
@@ -613,7 +629,7 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
     def controls_available(self) -> bool:
         return (
             self.controls_enabled
-            and bool(self.entry.data.get(CONF_CONTROL_PIN))
+            and valid_control_pin(self.entry.data.get(CONF_CONTROL_PIN))
             and not self.entry.data.get(CONF_PIN_BLOCKED, False)
         )
 
@@ -666,19 +682,9 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
             coupled_climate=True,
         )
 
-    async def _async_command(
-        self,
-        vin: str,
-        kind: str,
-        *,
-        locked: bool | None = None,
-        on: bool | None = None,
-        temperature: float | None = None,
-        duration: int | None = None,
-        coupled_climate: bool = False,
-    ) -> None:
-        if kind not in COMMAND_KINDS:
-            raise ServiceValidationError("This vehicle command is not supported.")
+    def _check_command_allowed(
+        self, vin: str, *, wake: bool = False
+    ) -> tuple[CommandClient, str]:
         if not self.controls_enabled:
             raise ServiceValidationError(
                 "Enable remote controls in the integration options first."
@@ -688,7 +694,7 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                 "Controls are paused after an unsuccessful or inconclusive PIN check. Verify the PIN in the app, then re-enter it using Reconfigure."
             )
         pin = self.entry.data.get(CONF_CONTROL_PIN)
-        if not pin:
+        if not valid_control_pin(pin):
             raise ServiceValidationError(
                 "Save the vehicle control PIN using Reconfigure first."
             )
@@ -702,13 +708,147 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
             raise HomeAssistantError(
                 "Another vehicle command is in progress. No command was sent."
             )
+        now = time.monotonic()
+        if wake:
+            saved_deadline = (
+                finite_number(self.entry.data.get(CONF_WAKE_COOLDOWN_UNTIL)) or 0.0
+            )
+            # An in-flight request may extend the saved deadline after an entry reload.
+            remaining = math.ceil(
+                max(self._wake_blocked_until - now, saved_deadline - time.time())
+            )
+            if remaining > 0:
+                raise HomeAssistantError(
+                    f"Wake cooldown. Wait {remaining}s before pressing again."
+                )
         if (
             self._last_command_at is not None
-            and time.monotonic() - self._last_command_at < COMMAND_COOLDOWN_SECONDS
+            and now - self._last_command_at < COMMAND_COOLDOWN_SECONDS
         ):
             raise HomeAssistantError(
                 "Wait at least 30 seconds between commands. Do not retry an unconfirmed action blindly."
             )
+        return self.command_client, pin
+
+    async def async_wake(self, vin: str) -> None:
+        """Handle one explicit button press without changing actuator feedback."""
+        client, _ = self._check_command_allowed(vin, wake=True)
+        requested_at = baseline = None
+        retry_after = 0.0
+
+        def on_send() -> None:
+            nonlocal requested_at, baseline
+            # Reserve cooldown before POST so an entry reload cannot erase it.
+            self._set_wake_cooldown(WAKE_COOLDOWN_SECONDS)
+            snapshot = (self.data or {}).get(vin)
+            baseline = snapshot.observed_at if snapshot else None
+            requested_at = dt_util.utcnow()
+
+        async with self._command_lock:
+            self.last_wake_status[vin] = "submitting"
+            self.last_wake_report.pop(vin, None)
+            self.async_update_listeners()
+            try:
+                await client.async_wake(vin, on_send=on_send)
+            except WakeQuotaExceeded as err:
+                retry_after = err.retry_after or 0.0
+                self.last_wake_status[vin] = "quota_exceeded"
+                raise HomeAssistantError(str(err)) from err
+            except WakeRejected as err:
+                self.last_wake_status[vin] = "rejected"
+                raise HomeAssistantError(str(err)) from err
+            except CommandOutcomeUnknown as err:
+                self.last_wake_status[vin] = "unknown_outcome"
+                raise HomeAssistantError(str(err)) from err
+            except ApiError as err:
+                self.last_wake_status[vin] = "not_sent"
+                raise HomeAssistantError(str(err)) from err
+            except asyncio.CancelledError:
+                self.last_wake_status[vin] = (
+                    "unknown_outcome" if requested_at is not None else "not_sent"
+                )
+                raise
+            except Exception:  # noqa: BLE001 — do not expose request details.
+                self.last_wake_status[vin] = (
+                    "unknown_outcome" if requested_at is not None else "not_sent"
+                )
+                raise HomeAssistantError(
+                    "The wake request could not be completed; check its status before retrying."
+                ) from None
+            else:
+                assert requested_at is not None
+                self.last_wake_status[vin] = "accepted_unconfirmed"
+                self.entry.async_create_background_task(
+                    self.hass,
+                    self._async_follow_wake(vin, requested_at, baseline),
+                    "Omoda / Jaecoo wake status checks",
+                    eager_start=False,
+                )
+            finally:
+                self._last_command_at = time.monotonic()
+                if requested_at is not None:
+                    self._set_wake_cooldown(max(WAKE_COOLDOWN_SECONDS, retry_after))
+                self.async_update_listeners()
+
+    def _set_wake_cooldown(self, seconds: float) -> None:
+        self._wake_blocked_until = time.monotonic() + seconds
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**self.entry.data, CONF_WAKE_COOLDOWN_UNTIL: time.time() + seconds},
+        )
+
+    async def _async_follow_wake(
+        self, vin: str, requested_at: datetime, baseline: datetime | None
+    ) -> None:
+        """Check only realtime for this VIN, without extra optional reads or writes."""
+        threshold = max(requested_at, baseline) if baseline is not None else requested_at
+        try:
+            async with asyncio.timeout(WAKE_STATUS_TIMEOUT):
+                for delay in WAKE_STATUS_DELAYS:
+                    await asyncio.sleep(delay)
+                    async with self._realtime_lock:
+                        if not self.last_update_success:
+                            return
+                        raw = await self.api.async_realtime(vin)
+                    now = dt_util.utcnow()
+                    snapshot = normalize_snapshot(raw, now)
+                    if snapshot.degraded or all(
+                        value is None
+                        for value in (
+                            snapshot.battery,
+                            snapshot.electric_range,
+                            snapshot.odometer,
+                            snapshot.door_locked,
+                            snapshot.climate_on,
+                            snapshot.cabin_temperature,
+                        )
+                    ):
+                        # A timestamp by itself is not vehicle telemetry.
+                        continue
+                    source = observation_time(raw, now, WAKE_SOURCE_TIME_KEYS)
+                    if source is not None and threshold < source <= now:
+                        self.last_wake_status[vin] = "confirmed"
+                        self.last_wake_report[vin] = source
+                        self.async_update_listeners()
+                        return
+        except (ApiError, TimeoutError):
+            # Stop on cloud/auth/rate-limit errors, with acceptance still unconfirmed.
+            pass
+
+    async def _async_command(
+        self,
+        vin: str,
+        kind: str,
+        *,
+        locked: bool | None = None,
+        on: bool | None = None,
+        temperature: float | None = None,
+        duration: int | None = None,
+        coupled_climate: bool = False,
+    ) -> None:
+        if kind not in COMMAND_KINDS:
+            raise ServiceValidationError("This vehicle command is not supported.")
+        client, pin = self._check_command_allowed(vin)
         async with self._command_lock:
             self._last_command_at = time.monotonic()
             self._last_command_kind[vin] = kind
@@ -730,21 +870,27 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                 duration = self.configured_duration()
             try:
                 if kind == "lock":
-                    await self.command_client.async_lock(vin, pin, locked)
+                    if locked is None:
+                        raise CommandError("Explicit lock state is required.")
+                    await client.async_lock(vin, pin, locked)
                 elif kind == "climate":
-                    await self.command_client.async_climate(
-                        vin, pin, on, temperature, duration
-                    )
+                    if on is None or temperature is None:
+                        raise CommandError(
+                            "Explicit climate state and temperature are required."
+                        )
+                    await client.async_climate(vin, pin, on, temperature, duration)
                 elif kind == "rapid_heat":
-                    await self.command_client.async_rapid_heat(
-                        vin, pin, on, temperature, duration
-                    )
+                    if on is None or temperature is None:
+                        raise CommandError(
+                            "Explicit climate state and temperature are required."
+                        )
+                    await client.async_rapid_heat(vin, pin, on, temperature, duration)
                 elif kind == "rear_defrost" and coupled_climate:
                     if on is None or temperature is None:
                         raise CommandError(
                             "Explicit climate state and temperature are required."
                         )
-                    await self.command_client.async_rear_defrost_with_climate(
+                    await client.async_rear_defrost_with_climate(
                         vin,
                         pin,
                         on,
@@ -753,7 +899,9 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                         acknowledge_climate_change=True,
                     )
                 else:  # The command kind was checked against COMMAND_KINDS above.
-                    await self.command_client.async_rear_defrost(vin, pin, on, duration)
+                    if on is None:
+                        raise CommandError("Explicit rear defrost state is required.")
+                    await client.async_rear_defrost(vin, pin, on, duration)
             except PinVerificationCancelled:
                 self._block_pin()
                 self.last_command_status[vin] = "pin_blocked"

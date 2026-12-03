@@ -18,6 +18,7 @@ from .services import async_register_actions
 PLATFORMS = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.LOCK,
     Platform.CLIMATE,
     Platform.SWITCH,

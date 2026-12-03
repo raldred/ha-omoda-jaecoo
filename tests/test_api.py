@@ -109,7 +109,7 @@ def test_independent_signature_vectors(monkeypatch):
     assert headers["timestamp"] == "1700000000123"
     assert headers["Authorization"] == "Basic bGVnZW5kQXBwOmxlZ2VuZEFwcA=="
     assert headers["DEPT-ID"] == "44"
-    assert api._realtime_body(VIN, 1700000000123) == {
+    assert api._signed_tsp_body(VIN, 1700000000123) == {
         "vin": VIN,
         "appId": "eu-1",
         "sign": "GQK6PXJRMF5AEGH99AW7SNBPL48O5H1/BSUELQHBPWA=",
@@ -270,7 +270,7 @@ def test_realtime_tsp_cached_and_safe_wire(monkeypatch):
     for url, request in session.calls[2:]:
         assert url == api.TSP + api.REALTIME_PATH
         assert request["headers"]["Authorization"] == "synthetic-tsp-token"
-        assert request["json"] == api._realtime_body(VIN, 1700000000123)
+        assert request["json"] == api._signed_tsp_body(VIN, 1700000000123)
     for _, request in session.calls:
         assert request["allow_redirects"] is False
         assert request["ssl"] is True

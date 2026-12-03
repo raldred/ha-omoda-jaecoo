@@ -52,6 +52,7 @@ class Response:
     def __init__(self, data=None, status=200, error=None):
         self.data, self.status, self.error = data, status, error
         self.released = False
+        self.headers: dict[str, str] = {}
 
     async def __aenter__(self):
         return self
@@ -570,11 +571,11 @@ def test_cancellation_preserves_safety_phase_and_no_retry(index, expected):
 def test_command_route_allowlist_and_no_constructor_requests():
     obj, session = client()
     with pytest.raises(commands.CommandError):
-        run(obj._post("wake", {}, {}))
+        run(obj._post("locate", {}, {}))
     assert not session.calls
     assert {
         key for key in commands.COMMAND_ROUTES if key in ("wake", "locate", "mqtt")
-    } == set()
+    } == {"wake"}
     assert set(api.ALLOWED_ROUTES) == {
         "token",
         "vehicles",
@@ -587,6 +588,88 @@ def test_command_route_allowlist_and_no_constructor_requests():
     for country in ("0", "44\r\nsecret", None):
         with pytest.raises(commands.CommandError):
             commands.CommandClient(obj._api, session, country)
+
+
+def wake_preflight():
+    return (
+        Response(authority((203, 1))),
+        Response({"code": "000000", "data": [{"vin": VIN}]}),
+    )
+
+
+def test_wake_uses_tsp_signature_and_no_pin_or_default_selection(monkeypatch):
+    monkeypatch.setattr(commands.time, "time", lambda: 1700000000.123)
+    obj, session = client(*wake_preflight(), Response(GOOD))
+    preflight_calls = []
+    run(obj.async_wake(VIN, on_send=lambda: preflight_calls.append(len(session.calls))))
+    wake_url, wake_request = session.calls[-1]
+    assert preflight_calls == [2]
+    assert [url for url, _ in session.calls] == [
+        api.BFF + "/tsp/v1/app/vmc/queryVehicleAuthority",
+        api.BFF + api.VEHICLES_PATH,
+        api.TSP + "/asc/vehicleControl/smsAwaken",
+    ]
+    assert wake_url.startswith(api.TSP)
+    assert bodies(session) == [
+        {"vin": VIN, "tUserId": "private-user-id", "channelId": "1"},
+        {},
+        api._signed_tsp_body(VIN, 1700000000123),  # Independently tested signature vector.
+    ]
+    assert set(bodies(session)[-1]) == {"vin", "appId", "sign"}
+    assert wake_request["headers"] == {
+        "Authorization": "private-tsp",
+        "timestamp": "1700000000123",
+        "x-TenantId": "",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": "okhttp/4.9.0",
+        "version": api.APP_VERSION,
+        "agent": "android",
+    }
+    assert wake_request["ssl"] is True
+    assert wake_request["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "vin, responses, call_count",
+    [
+        ("LTEST000000000099", (), 0),
+        (VIN, (Response(authority((204, 1))),), 1),
+        (VIN, (Response(authority((203, 1), (203, 0))),), 1),
+        (VIN, (Response(authority((203, 1))), Response(GOOD)), 2),
+    ],
+)
+def test_wake_fails_closed_before_submission(vin, responses, call_count):
+    obj, session = client(*responses)
+    with pytest.raises(commands.CommandError):
+        run(obj.async_wake(vin, on_send=lambda: pytest.fail("Must not submit")))
+    assert len(session.calls) == call_count
+
+
+@pytest.mark.parametrize(
+    "response, error",
+    [
+        (Response({"code": "A07312"}), commands.WakeQuotaExceeded),
+        (Response(status=429), commands.WakeQuotaExceeded),
+        (Response({"code": "A00084"}), commands.WakeRejected),
+        (Response({"code": "A00079"}), commands.CommandOutcomeUnknown),
+        (Response({"code": "000000", "ok": False}), commands.CommandOutcomeUnknown),
+        (Response({"code": "000000"}, status=500), commands.CommandOutcomeUnknown),
+        (Response(error=ValueError("private response")), commands.CommandOutcomeUnknown),
+        (TimeoutError("private timeout"), commands.CommandOutcomeUnknown),
+        (asyncio.CancelledError("private cancellation"), commands.CommandCancelled),
+    ],
+)
+def test_wake_not_retried_or_treated_as_accepted(response, error):
+    if isinstance(response, Response):
+        response.headers = {"Retry-After": "900"}
+    obj, session = client(*wake_preflight(), response)
+    with pytest.raises(error) as caught:
+        run(obj.async_wake(VIN, on_send=lambda: None))
+    assert "private" not in str(caught.value)
+    if isinstance(caught.value, commands.WakeQuotaExceeded):
+        assert caught.value.retry_after == 900
+    assert len(session.calls) == 3
 
 
 def test_task_ids_not_cached_across_explicit_commands():

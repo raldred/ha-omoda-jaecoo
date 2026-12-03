@@ -280,7 +280,7 @@ def _bff_headers(
     return headers
 
 
-def _realtime_body(vin: str, timestamp: int) -> dict[str, str]:
+def _signed_tsp_body(vin: str, timestamp: int) -> dict[str, str]:
     body = {"vin": vin, "appId": "eu-1"}
     canonical = "".join(f"{key}={body[key]}&" for key in sorted(body))
     canonical += f"secretKey={TSP_SECRET[::2]}&timestamp={timestamp}"
@@ -288,6 +288,19 @@ def _realtime_body(vin: str, timestamp: int) -> dict[str, str]:
         base64.b64encode(hashlib.sha256(canonical.encode()).digest()).decode().upper()
     )
     return body
+
+
+def _signed_tsp_headers(user_token: str, timestamp: int) -> dict[str, str]:
+    return {
+        "Authorization": user_token,
+        "timestamp": str(timestamp),
+        "x-TenantId": "",
+        "Content-Type": "application/json; charset=UTF-8",
+        "Accept": "application/json",
+        "User-Agent": "okhttp/4.9.0",
+        "version": APP_VERSION,
+        "agent": "android",
+    }
 
 
 class JaecooApi:
@@ -673,17 +686,8 @@ class JaecooApi:
         try:
             result = await self._post(
                 "realtime",
-                {
-                    "Authorization": user_token,
-                    "timestamp": str(ts),
-                    "x-TenantId": "",
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "Accept": "application/json",
-                    "User-Agent": "okhttp/4.9.0",
-                    "version": APP_VERSION,
-                    "agent": "android",
-                },
-                json=_realtime_body(vin, ts),
+                _signed_tsp_headers(user_token, ts),
+                json=_signed_tsp_body(vin, ts),
             )
         except ApiError:
             # A vehicle-service rejection is not proof that the account token is bad.
@@ -712,17 +716,8 @@ class JaecooApi:
         ts = int(time.time() * 1000)
         result = await self._post(
             route,
-            {
-                "Authorization": self._user_token,
-                "timestamp": str(ts),
-                "x-TenantId": "",
-                "Content-Type": "application/json; charset=UTF-8",
-                "Accept": "application/json",
-                "User-Agent": "okhttp/4.9.0",
-                "version": APP_VERSION,
-                "agent": "android",
-            },
-            json=_realtime_body(vin, ts),
+            _signed_tsp_headers(self._user_token, ts),
+            json=_signed_tsp_body(vin, ts),
         )
         return _payload(result) or None
 

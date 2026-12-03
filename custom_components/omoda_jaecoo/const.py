@@ -18,6 +18,7 @@ CONF_CONTROL_PIN = "control_pin"
 CONF_CLEAR_PIN = "clear_pin"
 CONF_ENABLE_CONTROLS = "enable_controls"
 CONF_PIN_BLOCKED = "pin_blocked"
+CONF_WAKE_COOLDOWN_UNTIL = "wake_cooldown_until"
 CONF_CLIMATE_DURATION = "climate_duration"
 DEFAULT_CLIMATE_DURATION = 15
 CONF_ENABLE_LOCATION = "enable_location"
