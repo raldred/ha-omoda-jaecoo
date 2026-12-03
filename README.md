@@ -238,7 +238,7 @@ The compatibility CI also runs HA 2026.7.1. HACS validation and Hassfest run wit
 Build a release from a committed tree:
 
 ```sh
-python3 scripts/build_release.py --ref HEAD --expected-version 0.7.3
+python3 scripts/build_release.py --ref HEAD --expected-version 0.7.4
 (cd dist && shasum -a 256 -c SHA256SUMS)
 ```
 
