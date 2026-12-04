@@ -25,7 +25,9 @@ async def test_climate_refreshes_are_bounded_and_never_resend(hass, entry, mock_
     await asyncio.wait_for(task, 2)
     await hass.async_block_till_done()
     assert mock_api.async_realtime.await_count == 5
-    client.async_climate.assert_awaited_once_with(VIN, PIN, True, 21, 15)
+    client.async_climate.assert_awaited_once_with(
+        VIN, PIN, True, 21, 15, reserve_wake=coord._reserve_climate_wake
+    )
     client.async_lock.assert_not_awaited()
     mock_api.async_control_session.assert_not_awaited()
     assert coord.data[VIN].climate_on is True

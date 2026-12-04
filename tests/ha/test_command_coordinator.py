@@ -79,8 +79,23 @@ async def test_climate_passes_configured_duration(hass, entry, mock_api):
     with patch.object(coord, "_start_climate_followup") as followup:
         await coord.async_climate(VIN, True, 21.5)
         followup.assert_called_once_with(VIN)
-    client.async_climate.assert_awaited_once_with(VIN, PIN, True, 21.5, 10)
+    client.async_climate.assert_awaited_once_with(
+        VIN, PIN, True, 21.5, 10, reserve_wake=coord._reserve_climate_wake
+    )
     assert coord.last_command_status[VIN] == "accepted_unconfirmed"
+
+
+async def test_climate_locate_reserves_shared_persistent_wake_cooldown(hass, entry, mock_api):
+    coord, client = await setup(hass, entry, mock_api)
+    coord._reserve_climate_wake(None)
+    coord._reserve_climate_wake(600)
+    assert coord._wake_cooldown_remaining() >= 599
+    coord._wake_blocked_until = 0  # The entry deadline survives coordinator reload.
+    with pytest.raises(HomeAssistantError, match="Wake cooldown"):
+        await coord.async_wake(VIN)
+    with pytest.raises(CommandError, match="climate was not sent"):
+        coord._reserve_climate_wake(None)
+    client.async_wake.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

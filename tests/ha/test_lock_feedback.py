@@ -453,6 +453,8 @@ async def test_newer_climate_status_not_overwritten_by_lock_followup(
     assert state(hass, "lock", "lock").state == ("unlocked" if confirmed else "unknown")
     assert mock_api.async_realtime.await_count == (1 if confirmed else 5)
     client.async_lock.assert_awaited_once_with(VIN, PIN, False)
-    client.async_climate.assert_awaited_once_with(VIN, PIN, True, 21, 15)
+    client.async_climate.assert_awaited_once_with(
+        VIN, PIN, True, 21, 15, reserve_wake=coord._reserve_climate_wake
+    )
     mock_api.async_control_session.assert_not_awaited()
     mock_api.async_login.assert_not_awaited()

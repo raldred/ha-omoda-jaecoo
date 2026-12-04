@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from .api import (
     _VEHICLE_LIST_KEYS,
     BFF,
+    REALTIME_PATH,
     TSP,
     TSP_SECRET,
     VEHICLES_PATH,
@@ -31,6 +32,7 @@ from .api import (
     JaecooApi,
     Vehicle,
     _bff_headers,
+    _payload,
     _retry_after,
     _signed_tsp_body,
     _signed_tsp_headers,
@@ -50,9 +52,14 @@ COMMAND_ROUTES = {
     "rapid_heat": (TSP, "/asc/vehicleControl/heatingControl"),
     "rear_defrost": (TSP, "/asc/vehicleControl/backDefrostingControl"),
     "wake": (TSP, "/asc/vehicleControl/smsAwaken"),
+    "climate_probe": (TSP, REALTIME_PATH),
+    "climate_locate": (TSP, "/asc/vehicleControl/vehicleLocation"),
 }
+_WAKE_ROUTES = frozenset({"wake", "climate_locate"})
 # Routes that can physically act on the car: an ambiguous outcome is never a failure.
-_PHYSICAL_ROUTES = frozenset({"lock", "climate", "rapid_heat", "rear_defrost", "wake"})
+_PHYSICAL_ROUTES = frozenset({"lock", "climate", "rapid_heat", "rear_defrost"}) | _WAKE_ROUTES
+_CLIMATE_WAKE_DELAYS = (2, 3, 5)
+_CLIMATE_PROBE_TIMEOUT = 5
 _ACCEPTED = frozenset({"000000", "A00079"})
 _PREPARATION_SUCCESS = frozenset({"000000", "0", "200"})
 _REJECTED = frozenset(
@@ -243,12 +250,15 @@ class CommandClient:
                 data=json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode(
                     "utf-8"
                 ),
-                timeout=aiohttp.ClientTimeout(total=40, connect=10),
+                timeout=aiohttp.ClientTimeout(
+                    total=_CLIMATE_PROBE_TIMEOUT if route == "climate_probe" else 40,
+                    connect=10,
+                ),
                 allow_redirects=False,
                 ssl=True,
                 raise_for_status=False,
             ) as response:
-                if route == "wake" and response.status == 429:
+                if route in _WAKE_ROUTES and response.status == 429:
                     raise WakeQuotaExceeded(
                         _retry_after(getattr(response, "headers", {}).get("Retry-After"))
                     )
@@ -264,7 +274,7 @@ class CommandClient:
                     ) from None
                 if not isinstance(result, dict):
                     raise failure("Backend returned an unexpected command response.")
-                if route == "wake" and result.get("code") == "A07312":
+                if route in _WAKE_ROUTES and result.get("code") in ("A07312", "429", 429):
                     raise WakeQuotaExceeded(
                         _retry_after(getattr(response, "headers", {}).get("Retry-After"))
                     )
@@ -438,6 +448,62 @@ class CommandClient:
                 "Wake acceptance is unknown; do not retry automatically."
             )
 
+    async def _climate_probe(
+        self, vin: str, credentials: ControlSession
+    ) -> dict[str, Any]:
+        timestamp = int(time.time() * 1000)
+        return await self._post(
+            "climate_probe",
+            _signed_tsp_headers(credentials.user_token, timestamp),
+            _signed_tsp_body(vin, timestamp),
+        )
+
+    @staticmethod
+    def _climate_probe_succeeded(result: dict[str, Any]) -> bool:
+        # Realtime reads can also return telemetry without an envelope code.
+        if result.get("code") is None and _payload(result):
+            result = {**result, "code": "000000"}
+        return _successful(result)
+
+    async def _wake_for_climate(
+        self,
+        vin: str,
+        credentials: ControlSession,
+        task_id: str,
+        reserve_wake: Callable[[float | None], None],
+    ) -> None:
+        probe = await self._climate_probe(vin, credentials)
+        # Only the explicit offline response triggers location. Zero HV,
+        # absent data, and an old timestamp aren't proof of sleep.
+        if probe.get("code") != "A07900":
+            if not self._climate_probe_succeeded(probe):
+                raise CommandError("Vehicle status check failed; climate was not sent.")
+            return
+        await self._authority(vin, credentials, 211)
+        reserve_wake(None)
+        try:
+            await self._send_control("climate_locate", vin, credentials, task_id, {})
+        except WakeQuotaExceeded as err:
+            if err.retry_after is not None:
+                reserve_wake(err.retry_after)
+            raise CommandError("Wake was rate limited; climate was not sent.") from None
+        except CommandOutcomeUnknown:
+            raise CommandError(
+                "Wake acceptance is unknown; climate was not sent. Do not retry blindly."
+            ) from None
+        for delay in _CLIMATE_WAKE_DELAYS:
+            await asyncio.sleep(delay)
+            report = await self._climate_probe(vin, credentials)
+            if report.get("code") == "A07900":
+                continue
+            if not self._climate_probe_succeeded(report):
+                raise CommandError("Vehicle status check failed; climate was not sent.")
+            if _permission_integer(_payload(report).get("hVoltageState")) in (0, 1):
+                # The backend reports vehicle telemetry again. This does not
+                # prove that HV is on or that the climate command will work.
+                return
+        raise CommandError("No vehicle telemetry after wake; climate was not sent.")
+
     async def _submit(
         self,
         vin: str,
@@ -447,10 +513,23 @@ class CommandClient:
         fields: dict[str, str],
         *,
         required: tuple[int, ...] = (),
+        reserve_wake: Callable[[float | None], None] | None = None,
     ) -> None:
         credentials = await self._control_session(vin)
         await self._authority(vin, credentials, category, required)
         task_id = await self._task_id(vin, pin, credentials)
+        if reserve_wake is not None:
+            await self._wake_for_climate(vin, credentials, task_id, reserve_wake)
+        await self._send_control(route, vin, credentials, task_id, fields)
+
+    async def _send_control(
+        self,
+        route: str,
+        vin: str,
+        credentials: ControlSession,
+        task_id: str,
+        fields: dict[str, str],
+    ) -> None:
         timestamp = int(time.time() * 1000)
         result = await self._post(
             route,
@@ -529,7 +608,14 @@ class CommandClient:
         await self._submit(vin, pin, 203, "lock", {"lockType": "0" if locked else "1"})
 
     async def async_climate(
-        self, vin: str, pin: str, on: bool, temperature: float, duration: int
+        self,
+        vin: str,
+        pin: str,
+        on: bool,
+        temperature: float,
+        duration: int,
+        *,
+        reserve_wake: Callable[[float | None], None] | None = None,
     ) -> None:
         vehicle = self._validate(vin, pin, on)
         self._check_temperature(vehicle, temperature)
@@ -545,6 +631,7 @@ class CommandClient:
                 "temperature": f"{temperature:.1f}",
                 "times": str(duration),
             },
+            reserve_wake=reserve_wake if on else None,
         )
 
     async def async_rapid_heat(

@@ -709,18 +709,10 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                 "Another vehicle command is in progress. No command was sent."
             )
         now = time.monotonic()
-        if wake:
-            saved_deadline = (
-                finite_number(self.entry.data.get(CONF_WAKE_COOLDOWN_UNTIL)) or 0.0
+        if wake and (remaining := self._wake_cooldown_remaining()) > 0:
+            raise HomeAssistantError(
+                f"Wake cooldown. Wait {remaining}s before pressing again."
             )
-            # An in-flight request may extend the saved deadline after an entry reload.
-            remaining = math.ceil(
-                max(self._wake_blocked_until - now, saved_deadline - time.time())
-            )
-            if remaining > 0:
-                raise HomeAssistantError(
-                    f"Wake cooldown. Wait {remaining}s before pressing again."
-                )
         if (
             self._last_command_at is not None
             and now - self._last_command_at < COMMAND_COOLDOWN_SECONDS
@@ -789,6 +781,23 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                 if requested_at is not None:
                     self._set_wake_cooldown(max(WAKE_COOLDOWN_SECONDS, retry_after))
                 self.async_update_listeners()
+
+    def _wake_cooldown_remaining(self) -> int:
+        saved_deadline = (
+            finite_number(self.entry.data.get(CONF_WAKE_COOLDOWN_UNTIL)) or 0.0
+        )
+        # An in-flight request may extend the saved deadline after an entry reload.
+        return math.ceil(
+            max(self._wake_blocked_until - time.monotonic(), saved_deadline - time.time())
+        )
+
+    def _reserve_climate_wake(self, retry_after: float | None) -> None:
+        remaining = self._wake_cooldown_remaining()
+        if retry_after is None and remaining > 0:
+            raise CommandError(
+                f"Wake cooldown. Wait {remaining}s; climate was not sent."
+            )
+        self._set_wake_cooldown(max(WAKE_COOLDOWN_SECONDS, remaining, retry_after or 0))
 
     def _set_wake_cooldown(self, seconds: float) -> None:
         self._wake_blocked_until = time.monotonic() + seconds
@@ -878,7 +887,17 @@ class OmodaJaecooCoordinator(DataUpdateCoordinator[dict[str, VehicleSnapshot]]):
                         raise CommandError(
                             "Explicit climate state and temperature are required."
                         )
-                    await client.async_climate(vin, pin, on, temperature, duration)
+                    if on:
+                        await client.async_climate(
+                            vin,
+                            pin,
+                            on,
+                            temperature,
+                            duration,
+                            reserve_wake=self._reserve_climate_wake,
+                        )
+                    else:
+                        await client.async_climate(vin, pin, on, temperature, duration)
                 elif kind == "rapid_heat":
                     if on is None or temperature is None:
                         raise CommandError(

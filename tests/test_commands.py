@@ -215,6 +215,68 @@ def test_climate_flat_body_off_also_includes_temperature_and_times(on, value):
     assert session.calls[-1][0] == api.TSP + "/asc/vehicleControl/airControl"
 
 
+@pytest.mark.parametrize("hv", (None, "0", "1"))
+def test_climate_start_does_not_wake_on_successful_probe(hv):
+    *prepare, climate = accepted(category=204)
+    obj, session = client(*prepare, Response({**GOOD, "body": {"hVoltageState": hv}}), climate)
+    run(obj.async_climate(VIN, PIN, True, 21, 15, reserve_wake=lambda _: pytest.fail("wake")))
+    assert [url for url, _ in session.calls[-2:]] == [
+        api.TSP + api.REALTIME_PATH, api.TSP + "/asc/vehicleControl/airControl",
+    ]
+
+
+def test_climate_start_wakes_once_after_offline_and_then_sends_climate(monkeypatch):
+    monkeypatch.setattr(commands, "_CLIMATE_WAKE_DELAYS", (0, 0, 0))
+    *prepare, climate = accepted(category=204)
+    offline = {"code": "A07900"}
+    obj, session = client(
+        *prepare, Response(offline), Response(authority((211, 1))),
+        Response({"code": "A00079"}), Response(offline),
+        Response({**GOOD, "body": {"hVoltageState": "0"}}), climate,
+    )
+    reserved = []
+    run(obj.async_climate(VIN, PIN, True, 21, 15, reserve_wake=reserved.append))
+    assert reserved == [None]
+    assert [url for url, _ in session.calls[4:]] == [
+        api.TSP + api.REALTIME_PATH,
+        api.BFF + commands.COMMAND_ROUTES["authority"][1],
+        api.TSP + "/asc/vehicleControl/vehicleLocation",
+        api.TSP + api.REALTIME_PATH, api.TSP + api.REALTIME_PATH,
+        api.TSP + "/asc/vehicleControl/airControl",
+    ]
+    locate = bodies(session)[6]
+    assert locate["taskId"] == "synthetic-task"
+    assert set(locate) == {"clientType", "seq", "taskId", "vin", "appId", "sign"}
+
+
+@pytest.mark.parametrize("scenario", ["denied", "timeout", "no_telemetry", "quota"])
+def test_climate_wake_failure_never_sends_climate_or_retries_wake(monkeypatch, scenario):
+    monkeypatch.setattr(commands, "_CLIMATE_WAKE_DELAYS", (0, 0, 0))
+    *prepare, _ = accepted(category=204)
+    offline = {"code": "A07900"}
+    quota = Response(status=429)
+    quota.headers["Retry-After"] = "600"
+    after_probe = {
+        "denied": [Response(authority((211, 0)))],
+        "timeout": [Response(authority((211, 1))), TimeoutError()],
+        "no_telemetry": [Response(authority((211, 1))), Response(GOOD)]
+        + [Response(offline) for _ in range(3)],
+        "quota": [Response(authority((211, 1))), quota],
+    }
+    obj, session = client(*prepare, Response(offline), *after_probe[scenario])
+    reserved = []
+    with pytest.raises(commands.CommandError):
+        run(obj.async_climate(VIN, PIN, True, 21, 15, reserve_wake=reserved.append))
+    assert reserved == {"denied": [], "quota": [None, 600]}.get(scenario, [None])
+    assert not session.responses
+
+
+def test_climate_stop_never_probes_or_wakes_even_with_callback():
+    obj, session = client(*accepted(category=204))
+    run(obj.async_climate(VIN, PIN, False, 21, 15, reserve_wake=lambda _: pytest.fail("wake")))
+    assert len(session.calls) == 5
+
+
 def conditioning(obj, route, *, on=True, temperature=21.0, duration=15, pin=PIN):
     """The rear-window route has no temperature: never invent one for it."""
     if route == "rapid_heat":
